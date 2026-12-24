@@ -13,6 +13,7 @@ import * as path from "node:path";
 
 import {
 	_clearEmbedInFlight,
+	_clearQmdStatusCaches,
 	_clearUpdateTimer,
 	_getEmbedInFlight,
 	_getUpdateTimer,
@@ -26,14 +27,17 @@ import {
 	buildMemoryContext,
 	buildQmdEnv,
 	buildQmdSpawn,
+	checkCollection,
 	clampSearchLimit,
 	dailyPath,
+	ensureCollectionForCurrentDir,
 	ensureDirs,
 	ensureQmdEmbed,
 	forgetBlocks,
 	getEmbedProbeTimeoutMs,
 	getExitSummaryReasoningEffort,
 	getExitSummaryTimeoutMs,
+	getQmdCollectionPath,
 	getQmdSearchTimeoutMs,
 	isExitSummaryEmpty,
 	isExitSummaryEnabled,
@@ -52,6 +56,7 @@ import {
 	scratchpadClearDone,
 	scratchpadToggle,
 	serializeScratchpad,
+	setupQmdCollection,
 	shortSessionId,
 	todayStr,
 	yesterdayStr,
@@ -2561,4 +2566,91 @@ describe("probeEmbeddings", () => {
 		}) as any);
 		expect(await probeEmbeddings()).toBe("unknown");
 	}, 10_000);
+});
+
+// ==========================================================================
+// 14. qmd collection path validation (PI_MEMORY_DIR switching)
+// ==========================================================================
+
+describe("qmd collection path validation", () => {
+	beforeEach(() => {
+		setupTmpDir();
+		_clearQmdStatusCaches();
+	});
+
+	afterEach(() => {
+		_resetExecFileForTest();
+		_clearQmdStatusCaches();
+		cleanupTmpDir();
+	});
+
+	/** Fake qmd CLI whose `pi-memory` collection can point at a different path. */
+	function stubQmd(collectionPath: string | null, state: { calls: string[][] }) {
+		_setExecFileForTest(((_file: string, args: string[], _opts: any, cb: any) => {
+			state.calls.push(args);
+			if (args[0] === "collection" && args[1] === "list") {
+				cb(
+					null,
+					collectionPath === null ? "No collections found." : "Collections (1):\n\npi-memory (qmd://pi-memory/)\n",
+					"",
+				);
+			} else if (args[0] === "collection" && args[1] === "show") {
+				cb(
+					collectionPath === null ? new Error("Collection not found") : null,
+					collectionPath === null
+						? ""
+						: `Collection: pi-memory\n  Path:     ${collectionPath}\n  Pattern:  **/*.md\n`,
+					"",
+				);
+			} else {
+				cb(null, "", "");
+			}
+		}) as any);
+	}
+
+	test("getQmdCollectionPath parses the Path line from qmd collection show", async () => {
+		const calls: string[][] = [];
+		stubQmd("/old/memory", { calls });
+		expect(await getQmdCollectionPath("pi-memory")).toBe("/old/memory");
+		expect(calls).toContainEqual(["collection", "show", "pi-memory"]);
+	});
+
+	test("checkCollection returns false when pi-memory points to a different directory", async () => {
+		stubQmd("/old/memory", { calls: [] });
+		expect(await checkCollection("pi-memory")).toBe(false);
+	});
+
+	test("checkCollection returns true when pi-memory points to MEMORY_DIR", async () => {
+		stubQmd(tmpDir, { calls: [] });
+		expect(await checkCollection("pi-memory")).toBe(true);
+	});
+
+	test("setupQmdCollection removes a stale collection before re-adding it", async () => {
+		const calls: string[][] = [];
+		stubQmd("/old/memory", { calls });
+		expect(await setupQmdCollection()).toBe(true);
+		expect(calls).toContainEqual(["collection", "remove", "pi-memory"]);
+		const addCall = calls.find((c) => c[0] === "collection" && c[1] === "add");
+		expect(addCall?.[2]).toBe(tmpDir);
+		expect(calls.indexOf(["collection", "remove", "pi-memory"])).toBeLessThan(calls.indexOf(addCall!));
+		expect(await checkCollection("pi-memory")).toBe(true);
+	});
+
+	test("ensureCollectionForCurrentDir migrates a stale collection and notifies", async () => {
+		const calls: string[][] = [];
+		stubQmd("/old/memory", { calls });
+		const notifications: string[] = [];
+		expect(await ensureCollectionForCurrentDir((msg) => notifications.push(msg))).toBe(true);
+		expect(calls).toContainEqual(["collection", "remove", "pi-memory"]);
+		expect(notifications).toEqual([]);
+	});
+
+	test("ensureCollectionForCurrentDir reports failure with instructions when migration fails", async () => {
+		_setExecFileForTest(((_file: string, _args: string[], _opts: any, cb: any) => {
+			cb(new Error("qmd failed"), "", "");
+		}) as any);
+		const notifications: string[] = [];
+		expect(await ensureCollectionForCurrentDir((msg) => notifications.push(msg))).toBe(false);
+		expect(notifications.join("\n")).toContain("qmd collection add");
+	});
 });
